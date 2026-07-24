@@ -176,7 +176,7 @@ function Select-ChromecastSsid {
     $output = netsh wlan show networks mode=bssid
     $ssids  = @(
         $output |
-        Select-String '^\s*SSID \d+\s+:\s+(Chromecast.+)$' |
+        Select-String '^\s*SSID \d+\s+:\s+(Chromecast.*)$' |
         ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() } |
         Sort-Object -Unique
     )
@@ -325,7 +325,7 @@ function Set-TlsConfig {
 function Invoke-CcGet {
     param([string]$Uri)
     Set-TlsConfig
-    $p = @{ Uri = $Uri; Method = 'GET'; ErrorAction = 'Stop' }
+    $p = @{ Uri = $Uri; Method = 'GET'; ErrorAction = 'Stop'; TimeoutSec = 10 }
     if ($PSVersionTable.PSVersion.Major -ge 6) { $p['SkipCertificateCheck'] = $true }
     return Invoke-RestMethod @p
 }
@@ -344,6 +344,7 @@ function Invoke-CcPost {
         ContentType = 'application/json'
         Headers     = @{ 'User-Agent' = '' }
         ErrorAction = 'Stop'
+        TimeoutSec  = 10
     }
     if ($PSVersionTable.PSVersion.Major -ge 6) { $p['SkipCertificateCheck'] = $true }
     return Invoke-RestMethod @p
@@ -363,11 +364,12 @@ function Get-EurekaInfo {
         @{ Url = "http://${CC_HOTSPOT_IP}:${CC_PORT}${CC_EUREKA}"; Label = $CC_HOTSPOT_IP;      Ip = $CC_HOTSPOT_IP    }
     )) {
         try {
+            Write-Log "Probing primary endpoint: $($endpoint.Label)..."
             $info          = Invoke-CcGet -Uri $endpoint.Url
             $script:CcIp   = $endpoint.Ip
             Write-Ok "Reached via $($endpoint.Label)"
             return $info
-        } catch { <# try next endpoint #> }
+        } catch { Write-Log "   -> Failed to connect to $($endpoint.Label)." <# try next endpoint #> }
     }
 
     # Fall back: parse arp -a for dynamic entries and probe each
@@ -379,14 +381,23 @@ function Get-EurekaInfo {
         ForEach-Object { $_.Matches[0].Groups[1].Value }
     )
 
+    if ($ips.Count -eq 0) {
+        Write-Log "No dynamic IP addresses found in the local ARP cache."
+    } else {
+        Write-Log "Found $($ips.Count) potential device(s) to scan."
+    }
+
+    $count = 1
     foreach ($ip in $ips) {
         try {
+            Write-Log "Scanning fallback IP [$($count)/$($ips.Count)]: $ip..."
             $url           = "http://${ip}:${CC_PORT}${CC_EUREKA}"
             $info          = Invoke-CcGet -Uri $url
             $script:CcIp   = $ip
             Write-Ok "Reached via arp fallback: $ip"
             return $info
         } catch { <# try next IP #> }
+        $count++ 
     }
 
     Write-Fail 'Could not reach Chromecast on hotspot network. Is the device broadcasting?'
