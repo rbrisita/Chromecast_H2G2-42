@@ -142,20 +142,24 @@ function Invoke-ElevatedIfNeeded {
 
 # =============================================================================
 # SECTION 3: Wireless Interface Detection
-# Reads the first interface name reported by netsh wlan show interfaces.
+# Uses Get-NetAdapter because netsh output is translated on non-English Windows.
 # =============================================================================
 
 function Get-WifiInterface {
     Write-Log 'Detecting wireless interface...'
 
-    $output = netsh wlan show interfaces 2>&1
-    $match  = $output | Select-String '^\s+Name\s+:\s+(.+)$'
+    # NdisPhysicalMedium 9 = Native 802.11. Prefer an adapter that is already up.
+    $adapters = @(
+        Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+        Where-Object { [int]$_.NdisPhysicalMedium -eq 9 } |
+        Sort-Object { [int]$_.InterfaceOperationalStatus -ne 1 }
+    )
 
-    if (-not $match) {
+    if ($adapters.Count -eq 0) {
         Write-Fail 'No wireless interface found. Ensure a WiFi adapter is installed and enabled.'
     }
 
-    $script:Iface = $match[0].Matches[0].Groups[1].Value.Trim()
+    $script:Iface = $adapters[0].Name
     Write-Ok "Interface: $($script:Iface)"
 }
 
@@ -209,7 +213,7 @@ function Select-ChromecastSsid {
 # SECTION 5: WiFi Connect via netsh
 # netsh requires a saved profile XML to connect to any network. We build a
 # minimal profile on the fly, add it (removing any prior profile with the same
-# name first), connect, then poll until State = connected or timeout.
+# name first), connect, then poll until connected or timeout.
 # =============================================================================
 
 function New-WifiProfileXml {
@@ -265,7 +269,11 @@ function Wait-WifiConnected {
 
     while ((Get-Date) -lt $deadline) {
         $out = (netsh wlan show interfaces 2>&1) | Out-String
-        if ($out -match "SSID\s+:\s+$escaped" -and $out -match 'State\s+:\s+connected') {
+        # "SSID" is not translated by Windows, but "State : connected" is, so the
+        # link state is read as a number instead (InterfaceOperationalStatus 1 = up).
+        $adapter = Get-NetAdapter -Name $script:Iface -ErrorAction SilentlyContinue
+        if ($out -match "(?m)^\s+SSID\s+:\s+$escaped\s*$" -and
+            $adapter -and [int]$adapter.InterfaceOperationalStatus -eq 1) {
             return $true
         }
         Start-Sleep -Seconds 2
@@ -355,6 +363,14 @@ function Invoke-CcPost {
 # Extends it with mDNS, static IP, and arp -a fallbacks.
 # =============================================================================
 
+# Returns unicast IPs from arp -a. Broadcast/multicast entries are dropped by MAC
+# because the "dynamic"/"static" column is translated on non-English Windows.
+function Get-ArpIps {
+    arp -a 2>&1 |
+    Select-String '^\s*(\d+\.\d+\.\d+\.\d+)\s+(?!ff-ff-ff|01-00-5e)(?:[\da-f]{2}-){5}[\da-f]{2}\s' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value }
+}
+
 function Get-EurekaInfo {
     Write-Log 'Fetching Chromecast device info...'
 
@@ -370,14 +386,10 @@ function Get-EurekaInfo {
         } catch { <# try next endpoint #> }
     }
 
-    # Fall back: parse arp -a for dynamic entries and probe each
+    # Fall back: parse arp -a for unicast entries and probe each
     Write-Warn 'mDNS and static IP failed; scanning via arp -a...'
 
-    $ips = @(
-        arp -a 2>&1 |
-        Select-String '(\d+\.\d+\.\d+\.\d+)\s+[\da-f-]+\s+dynamic' |
-        ForEach-Object { $_.Matches[0].Groups[1].Value }
-    )
+    $ips = @(Get-ArpIps)
 
     foreach ($ip in $ips) {
         try {
@@ -515,11 +527,7 @@ function Confirm-ChromecastOnline {
     # 2. arp -a fallback
     Write-Warn 'mDNS lookup failed; scanning via arp -a...'
 
-    $ips = @(
-        arp -a 2>&1 |
-        Select-String '(\d+\.\d+\.\d+\.\d+)\s+[\da-f-]+\s+dynamic' |
-        ForEach-Object { $_.Matches[0].Groups[1].Value }
-    )
+    $ips = @(Get-ArpIps)
 
     foreach ($ip in $ips) {
         try {
