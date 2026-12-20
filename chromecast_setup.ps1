@@ -24,6 +24,12 @@
                     elevated automatically if needed.
 #>
 
+param(
+    # Set when the script re-launches itself elevated, so that the new window
+    # stays open at the end instead of closing before the output can be read.
+    [switch]$Relaunched
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -41,6 +47,8 @@ $script:HotspotProfile  = ''     # Temporary profile added for the hotspot
 $script:SwitchedNetwork = $false # True once the PC has left its own network
 $script:RestoreProfile  = $null  # Saved profile the PC was using before
 $script:Restored        = $false
+$script:Logging         = $false
+$script:LogFile         = ''
 
 # --- Folder of this script: .env is read from and logs\ are written here ----
 $ScriptDir = $PSScriptRoot
@@ -115,11 +123,34 @@ function Write-Log  { param([string]$Msg) Write-Host "`n[*] $Msg" }
 function Write-Ok   { param([string]$Msg) Write-Host "    + $Msg" -ForegroundColor Green }
 function Write-Warn { param([string]$Msg) Write-Host "[!] $Msg"   -ForegroundColor Yellow }
 
-# Writes a red error and throws so the finally block in Main still runs.
+# Throws so the finally block in Main still runs; Main prints the message.
 function Write-Fail {
     param([string]$Msg)
-    Write-Host "[!] $Msg" -ForegroundColor Red
-    throw $Msg
+    $ex = New-Object System.Exception $Msg
+    $ex.Data['Expected'] = $true
+    throw $ex
+}
+
+# Writes the whole console output to logs\chromecast_setup_<date>_<time>.log
+# next to the script. Passwords are never printed, so they never reach the log.
+function Start-Log {
+    $dir = Join-Path $ScriptDir 'logs'
+    try {
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $script:LogFile = Join-Path $dir ('chromecast_setup_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
+        $null = Start-Transcript -Path $script:LogFile
+        $script:Logging = $true
+        Write-Ok "Log file: $($script:LogFile)"
+    } catch {
+        Write-Warn "Could not start log file: $($_.Exception.Message)"
+    }
+}
+
+function Stop-Log {
+    if (-not $script:Logging) { return }
+    $script:Logging = $false
+    try { $null = Stop-Transcript } catch { }
+    Write-Host "`n    Log saved to $($script:LogFile)"
 }
 
 # =============================================================================
@@ -142,7 +173,7 @@ function Invoke-ElevatedIfNeeded {
     # Use pwsh.exe for PowerShell 7+, powershell.exe for 5.1
     $exe = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh.exe' } else { 'powershell.exe' }
     Start-Process -FilePath $exe `
-        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" `
+        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Relaunched" `
         -Verb RunAs
     exit
 }
@@ -664,8 +695,9 @@ function Confirm-ChromecastOnline {
 
 function Main {
     try {
-        # -- 1. Elevate if needed -------------------------------------------
+        # -- 1. Elevate if needed, start log file --------------------------
         Invoke-ElevatedIfNeeded
+        Start-Log
 
         # -- 2. Detect wireless interface and current network --------------
         Get-WifiInterface
@@ -732,12 +764,19 @@ function Main {
 
         Write-Log "Done. Chromecast '$($script:CcSsid)' has been configured for '$HomeSsid'."
 
+    } catch {
+        Write-Host "`n[!] $($_.Exception.Message)" -ForegroundColor Red
+        if (-not $_.Exception.Data.Contains('Expected')) {
+            Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+        }
     } finally {
         # Always put the PC back on its own network and scrub temp files
         Restore-Wifi
         if (Test-Path $WorkDir) {
             Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
         }
+        Stop-Log
+        if ($Relaunched) { $null = Read-Host "`nPress Enter to close this window" }
     }
 }
 

@@ -1,2 +1,5 @@
 # Local settings with the WiFi password
 .env
+
+# Log files written by chromecast_setup.ps1
+logs/
