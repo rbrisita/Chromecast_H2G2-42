@@ -24,6 +24,12 @@
                     elevated automatically if needed.
 #>
 
+param(
+    # Set when the script re-launches itself elevated, so that the new window
+    # stays open at the end instead of closing before the output can be read.
+    [switch]$Relaunched
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -37,6 +43,15 @@ $CC_CFG_NET    = '/setup/configured_networks'
 $script:Iface  = ''    # Wireless interface name  (e.g. "Wi-Fi")
 $script:CcSsid = ''    # Chosen Chromecast hotspot SSID
 $script:CcIp   = ''    # Chromecast IP or hostname on the active network
+$script:HotspotProfile  = ''     # Temporary profile added for the hotspot
+$script:SwitchedNetwork = $false # True once the PC has left its own network
+$script:RestoreProfile  = $null  # Saved profile the PC was using before
+$script:Restored        = $false
+$script:Logging         = $false
+$script:LogFile         = ''
+
+# --- Folder of this script: .env is read from and logs\ are written here ----
+$ScriptDir = $PSScriptRoot
 
 # --- Temp workspace - scrubbed in finally block -------------------------------
 $WorkDir = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName())
@@ -108,11 +123,34 @@ function Write-Log  { param([string]$Msg) Write-Host "`n[*] $Msg" }
 function Write-Ok   { param([string]$Msg) Write-Host "    + $Msg" -ForegroundColor Green }
 function Write-Warn { param([string]$Msg) Write-Host "[!] $Msg"   -ForegroundColor Yellow }
 
-# Writes a red error and throws so the finally block in Main still runs.
+# Throws so the finally block in Main still runs; Main prints the message.
 function Write-Fail {
     param([string]$Msg)
-    Write-Host "[!] $Msg" -ForegroundColor Red
-    throw $Msg
+    $ex = New-Object System.Exception $Msg
+    $ex.Data['Expected'] = $true
+    throw $ex
+}
+
+# Writes the whole console output to logs\chromecast_setup_<date>_<time>.log
+# next to the script. Passwords are never printed, so they never reach the log.
+function Start-Log {
+    $dir = Join-Path $ScriptDir 'logs'
+    try {
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $script:LogFile = Join-Path $dir ('chromecast_setup_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
+        $null = Start-Transcript -Path $script:LogFile
+        $script:Logging = $true
+        Write-Ok "Log file: $($script:LogFile)"
+    } catch {
+        Write-Warn "Could not start log file: $($_.Exception.Message)"
+    }
+}
+
+function Stop-Log {
+    if (-not $script:Logging) { return }
+    $script:Logging = $false
+    try { $null = Stop-Transcript } catch { }
+    Write-Host "`n    Log saved to $($script:LogFile)"
 }
 
 # =============================================================================
@@ -135,27 +173,31 @@ function Invoke-ElevatedIfNeeded {
     # Use pwsh.exe for PowerShell 7+, powershell.exe for 5.1
     $exe = if ($PSVersionTable.PSVersion.Major -ge 6) { 'pwsh.exe' } else { 'powershell.exe' }
     Start-Process -FilePath $exe `
-        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" `
+        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Relaunched" `
         -Verb RunAs
     exit
 }
 
 # =============================================================================
 # SECTION 3: Wireless Interface Detection
-# Reads the first interface name reported by netsh wlan show interfaces.
+# Uses Get-NetAdapter because netsh output is translated on non-English Windows.
 # =============================================================================
 
 function Get-WifiInterface {
     Write-Log 'Detecting wireless interface...'
 
-    $output = netsh wlan show interfaces 2>&1
-    $match  = $output | Select-String '^\s+Name\s+:\s+(.+)$'
+    # NdisPhysicalMedium 9 = Native 802.11. Prefer an adapter that is already up.
+    $adapters = @(
+        Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+        Where-Object { [int]$_.NdisPhysicalMedium -eq 9 } |
+        Sort-Object { [int]$_.InterfaceOperationalStatus -ne 1 }
+    )
 
-    if (-not $match) {
+    if ($adapters.Count -eq 0) {
         Write-Fail 'No wireless interface found. Ensure a WiFi adapter is installed and enabled.'
     }
 
-    $script:Iface = $match[0].Matches[0].Groups[1].Value.Trim()
+    $script:Iface = $adapters[0].Name
     Write-Ok "Interface: $($script:Iface)"
 }
 
@@ -206,18 +248,149 @@ function Select-ChromecastSsid {
 }
 
 # =============================================================================
-# SECTION 5: WiFi Connect via netsh
-# netsh requires a saved profile XML to connect to any network. We build a
-# minimal profile on the fly, add it (removing any prior profile with the same
-# name first), connect, then poll until State = connected or timeout.
+# SECTION 5: Settings, passwords and WiFi handling
+#
+# The PC's own saved WiFi profiles are never deleted, changed or created. Only
+# a temporary open profile for the Chromecast hotspot is added, and it is
+# removed again at the end. Afterwards the PC reconnects with the saved profile
+# it was using before the script started.
+#
+# netsh output is translated on non-English Windows. Only the untranslated
+# "SSID" line is parsed; everything else comes from Get-NetAdapter or from
+# exported profile XML, which is the same in every language.
 # =============================================================================
 
-function New-WifiProfileXml {
-    param([string]$Ssid, [string]$Password)
+# Reads KEY=VALUE lines from a .env file. Lines starting with # are comments.
+# Everything after the first "=" is the value (no inline comments, so "#" can
+# be part of a password); surrounding quotes are removed.
+function Import-DotEnv {
+    param([string]$Path)
+    $vars = @{}
+    if (-not (Test-Path -LiteralPath $Path)) { return $vars }
 
-    if ([string]::IsNullOrEmpty($Password)) {
-        # Open network - used for Chromecast hotspot
-        return @"
+    foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        if ($line -match '^\s*(#|$)') { continue }
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+            $key = $Matches[1]
+            $val = $Matches[2].Trim()
+            if ($val.Length -ge 2 -and $val[0] -eq $val[$val.Length - 1] -and "$($val[0])" -match "^['""]$") {
+                $val = $val.Substring(1, $val.Length - 2)
+            }
+            $vars[$key] = $val
+        }
+    }
+    Write-Ok "Settings loaded from $Path"
+    return $vars
+}
+
+# Reads a line without echoing it and returns it as a plain string.
+function Read-Secret {
+    param([string]$Prompt)
+    $sec  = Read-Host $Prompt -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try     { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+# SSID the wireless adapter is connected to right now, or '' if none.
+function Get-CurrentSsid {
+    $adapter = Get-NetAdapter -Name $script:Iface -ErrorAction SilentlyContinue
+    if (-not $adapter -or [int]$adapter.InterfaceOperationalStatus -ne 1) { return '' }
+
+    $out = (netsh wlan show interfaces 2>&1) | Out-String
+    if ($out -match '(?m)^\s+SSID\s+:\s*(.+?)\s*$') { return $Matches[1] }
+    return ''
+}
+
+function Wait-WifiConnected {
+    param([string]$Ssid, [int]$TimeoutSec = 30)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-CurrentSsid) -ceq $Ssid) { return $true }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
+# Finds the saved Windows profile for an SSID, read-only. Returns its profile
+# name and stored password, or $null. The export holds passwords in clear text,
+# so it is deleted right after reading.
+function Get-SavedWifiProfile {
+    param([string]$Ssid)
+
+    $dir = Join-Path $WorkDir ([System.IO.Path]::GetRandomFileName())
+    $null = New-Item -ItemType Directory -Path $dir
+    $ns   = @{ w = 'http://www.microsoft.com/networking/WLAN/profile/v1' }
+
+    try {
+        $null = netsh wlan export profile folder="$dir" interface="$($script:Iface)" key=clear 2>&1
+
+        foreach ($file in Get-ChildItem -LiteralPath $dir -Filter '*.xml') {
+            $xml = New-Object System.Xml.XmlDocument
+            try { $xml.Load($file.FullName) } catch { continue }
+
+            $ssidNode = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:SSIDConfig/w:SSID/w:name' |
+                        Select-Object -First 1
+            if (-not $ssidNode -or $ssidNode.Node.InnerText -cne $Ssid) { continue }
+
+            $nameNode = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:name' |
+                        Select-Object -First 1
+            $keyNode  = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:MSM/w:security/w:sharedKey/w:keyMaterial' |
+                        Select-Object -First 1
+
+            return [pscustomobject]@{
+                Name = $nameNode.Node.InnerText
+                Ssid = $Ssid
+                Key  = if ($keyNode) { $keyNode.Node.InnerText } else { '' }
+            }
+        }
+        return $null
+    } finally {
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    }
+}
+
+# Gets the home WiFi password from .env, the saved Windows profile or a prompt,
+# and catches typos by comparing with the saved profile or asking twice.
+function Get-HomePassword {
+    param([string]$Ssid, $Saved, [string]$EnvPassword)
+
+    $savedKey = if ($Saved) { $Saved.Key } else { '' }
+
+    if (-not [string]::IsNullOrEmpty($EnvPassword)) {
+        $pw = $EnvPassword
+        Write-Ok 'Home WiFi password taken from .env.'
+    } elseif ($savedKey) {
+        $pw = Read-Secret '  Home WiFi Password (press Enter to use the one saved in Windows)'
+        if ($pw -eq '') {
+            Write-Ok "Using the password saved in Windows for '$Ssid'."
+            return $savedKey
+        }
+    } else {
+        $pw = Read-Secret '  Home WiFi Password'
+        if ($pw -eq '') { Write-Fail 'Password cannot be empty.' }
+        $again = Read-Secret '  Repeat Home WiFi Password'
+        if ($pw -cne $again) { Write-Fail 'The two passwords do not match.' }
+    }
+
+    if ($savedKey -and $pw -cne $savedKey) {
+        Write-Warn "This password differs from the one saved in Windows for '$Ssid'."
+        $answer = Read-Host '  Continue anyway? [y/N]'
+        if ($answer -notmatch '^\s*(y|yes|j|ja)\s*$') { Write-Fail 'Aborted. Please check the password.' }
+    }
+
+    if ($pw.Length -lt 8 -or $pw.Length -gt 64) {
+        Write-Warn 'WPA2 passwords are 8 to 63 characters long. Please double-check it.'
+    }
+    return $pw
+}
+
+function Connect-ChromecastHotspot {
+    param([string]$Ssid)
+    Write-Log "Connecting to '$Ssid'..."
+
+    $profileXml = @"
 <?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
   <name>$Ssid</name>
@@ -231,64 +404,19 @@ function New-WifiProfileXml {
   </authEncryption></security></MSM>
 </WLANProfile>
 "@
-    }
+    $profilePath = Join-Path $WorkDir 'hotspot_profile.xml'
+    $profileXml | Out-File -FilePath $profilePath -Encoding utf8 -Force
 
-    # WPA2-PSK - used for home network
-    return @"
-<?xml version="1.0"?>
-<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>$Ssid</name>
-  <SSIDConfig><SSID><name>$Ssid</name></SSID></SSIDConfig>
-  <connectionType>ESS</connectionType>
-  <connectionMode>manual</connectionMode>
-  <MSM><security>
-    <authEncryption>
-      <authentication>WPA2PSK</authentication>
-      <encryption>AES</encryption>
-      <useOneX>false</useOneX>
-    </authEncryption>
-    <sharedKey>
-      <keyType>passPhrase</keyType>
-      <protected>false</protected>
-      <keyMaterial>$Password</keyMaterial>
-    </sharedKey>
-  </security></MSM>
-</WLANProfile>
-"@
-}
-
-function Wait-WifiConnected {
-    param([string]$Ssid, [int]$TimeoutSec = 30)
-
-    $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    $escaped  = [regex]::Escape($Ssid)
-
-    while ((Get-Date) -lt $deadline) {
-        $out = (netsh wlan show interfaces 2>&1) | Out-String
-        if ($out -match "SSID\s+:\s+$escaped" -and $out -match 'State\s+:\s+connected') {
-            return $true
-        }
-        Start-Sleep -Seconds 2
-    }
-    return $false
-}
-
-function Connect-Wifi {
-    param([string]$Ssid, [string]$Password = '')
-    Write-Log "Connecting to '$Ssid'..."
-
-    $profilePath = Join-Path $WorkDir 'profile.xml'
-    New-WifiProfileXml -Ssid $Ssid -Password $Password |
-        Out-File -FilePath $profilePath -Encoding utf8 -Force
-
-    # Remove any pre-existing profile to avoid stale config conflicts
+    # Only the Chromecast's own hotspot profile is ever replaced.
     $null = netsh wlan delete profile name="$Ssid" interface="$($script:Iface)" 2>&1
 
     $addOut = netsh wlan add profile filename="$profilePath" `
                     interface="$($script:Iface)" user=all 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Fail "Failed to add WiFi profile for '$Ssid': $addOut"
+        Write-Fail "Failed to add temporary WiFi profile for '$Ssid': $addOut"
     }
+    $script:HotspotProfile  = $Ssid
+    $script:SwitchedNetwork = $true
 
     $connOut = netsh wlan connect name="$Ssid" interface="$($script:Iface)" 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -300,6 +428,33 @@ function Connect-Wifi {
     }
 
     Write-Ok "Connected to '$Ssid'."
+}
+
+# Removes the temporary hotspot profile and reconnects the PC with the saved
+# profile it used before. Runs at most once, also after an error.
+function Restore-Wifi {
+    if ($script:Restored -or -not $script:SwitchedNetwork) { return }
+    $script:Restored = $true
+
+    if ($script:HotspotProfile) {
+        $null = netsh wlan delete profile name="$($script:HotspotProfile)" interface="$($script:Iface)" 2>&1
+        Write-Ok "Removed temporary profile '$($script:HotspotProfile)'."
+        $script:HotspotProfile = ''
+    }
+
+    $p = $script:RestoreProfile
+    if (-not $p) {
+        Write-Warn 'The PC was not connected to a saved WiFi before. Reconnect manually if needed.'
+        return
+    }
+
+    Write-Log "Reconnecting to '$($p.Ssid)' using its saved Windows profile..."
+    $null = netsh wlan connect name="$($p.Name)" ssid="$($p.Ssid)" interface="$($script:Iface)" 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Wait-WifiConnected -Ssid $p.Ssid -TimeoutSec 30)) {
+        Write-Warn "Could not reconnect to '$($p.Ssid)' automatically. Its saved profile is unchanged; reconnect manually."
+        return
+    }
+    Write-Ok "Reconnected to '$($p.Ssid)'."
 }
 
 # =============================================================================
@@ -355,6 +510,14 @@ function Invoke-CcPost {
 # Extends it with mDNS, static IP, and arp -a fallbacks.
 # =============================================================================
 
+# Returns unicast IPs from arp -a. Broadcast/multicast entries are dropped by MAC
+# because the "dynamic"/"static" column is translated on non-English Windows.
+function Get-ArpIps {
+    arp -a 2>&1 |
+    Select-String '^\s*(\d+\.\d+\.\d+\.\d+)\s+(?!ff-ff-ff|01-00-5e)(?:[\da-f]{2}-){5}[\da-f]{2}\s' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value }
+}
+
 function Get-EurekaInfo {
     Write-Log 'Fetching Chromecast device info...'
 
@@ -370,14 +533,10 @@ function Get-EurekaInfo {
         } catch { <# try next endpoint #> }
     }
 
-    # Fall back: parse arp -a for dynamic entries and probe each
+    # Fall back: parse arp -a for unicast entries and probe each
     Write-Warn 'mDNS and static IP failed; scanning via arp -a...'
 
-    $ips = @(
-        arp -a 2>&1 |
-        Select-String '(\d+\.\d+\.\d+\.\d+)\s+[\da-f-]+\s+dynamic' |
-        ForEach-Object { $_.Matches[0].Groups[1].Value }
-    )
+    $ips = @(Get-ArpIps)
 
     foreach ($ip in $ips) {
         try {
@@ -515,11 +674,7 @@ function Confirm-ChromecastOnline {
     # 2. arp -a fallback
     Write-Warn 'mDNS lookup failed; scanning via arp -a...'
 
-    $ips = @(
-        arp -a 2>&1 |
-        Select-String '(\d+\.\d+\.\d+\.\d+)\s+[\da-f-]+\s+dynamic' |
-        ForEach-Object { $_.Matches[0].Groups[1].Value }
-    )
+    $ips = @(Get-ArpIps)
 
     foreach ($ip in $ips) {
         try {
@@ -529,7 +684,9 @@ function Confirm-ChromecastOnline {
         } catch { <# try next IP #> }
     }
 
-    Write-Warn "Chromecast not found on home network. It may still be connecting - check again in 30s."
+    Write-Warn 'Chromecast not found on the home network yet. It may still be connecting.'
+    Write-Warn 'If the TV still shows the setup screen after a minute, the WiFi password was'
+    Write-Warn 'probably wrong. The hotspot stays on in that case, so just run the script again.'
 }
 
 # =============================================================================
@@ -538,26 +695,47 @@ function Confirm-ChromecastOnline {
 
 function Main {
     try {
-        # -- 1. Elevate if needed -------------------------------------------
+        # -- 1. Elevate if needed, start log file --------------------------
         Invoke-ElevatedIfNeeded
+        Start-Log
 
-        # -- 2. Detect wireless interface ----------------------------------
+        # -- 2. Detect wireless interface and current network --------------
         Get-WifiInterface
 
-        # -- 3. Prompt for home WiFi credentials ---------------------------
+        $origSsid = Get-CurrentSsid
+        if ($origSsid -like 'Chromecast*') {
+            Write-Warn "The PC is connected to '$origSsid'; this will not be restored afterwards."
+            $origSsid = ''
+        } elseif ($origSsid) {
+            Write-Ok "Currently connected to '$origSsid'; it will be restored at the end."
+        }
+
+        # -- 3. Home WiFi credentials (.env, saved profile or prompt) ------
+        $settings = Import-DotEnv -Path (Join-Path $ScriptDir '.env')
+
         Write-Host ''
-        $HomeSsid   = Read-Host '  Home WiFi SSID'
-        $HomePwdSec = Read-Host '  Home WiFi Password' -AsSecureString
-        # Unwrap SecureString for use with crypto and netsh profile XML
-        $HomePwd    = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
-                          [Runtime.InteropServices.Marshal]::SecureStringToBSTR($HomePwdSec))
+        if ($settings.ContainsKey('WIFI_SSID') -and $settings['WIFI_SSID']) {
+            $HomeSsid = $settings['WIFI_SSID']
+            Write-Ok "Home WiFi SSID taken from .env: $HomeSsid"
+        } else {
+            $HomeSsid = Read-Host '  Home WiFi SSID'
+        }
         if ([string]::IsNullOrEmpty($HomeSsid)) { Write-Fail 'SSID cannot be empty.' }
+
+        $saved = Get-SavedWifiProfile -Ssid $HomeSsid
+        $envPw = if ($settings.ContainsKey('WIFI_PASSWORD')) { $settings['WIFI_PASSWORD'] } else { '' }
+        $HomePwd = Get-HomePassword -Ssid $HomeSsid -Saved $saved -EnvPassword $envPw
+
+        if ($origSsid) {
+            $script:RestoreProfile = if ($origSsid -ceq $HomeSsid) { $saved }
+                                     else { Get-SavedWifiProfile -Ssid $origSsid }
+        }
 
         # -- 4. Scan for and select Chromecast hotspot ---------------------
         Select-ChromecastSsid
 
-        # -- 5. Connect to Chromecast hotspot (open network) ---------------
-        Connect-Wifi -Ssid $script:CcSsid -Password ''
+        # -- 5. Connect to Chromecast hotspot (temporary open profile) -----
+        Connect-ChromecastHotspot -Ssid $script:CcSsid
         Start-Sleep -Seconds 3
 
         # -- 6. Fetch eureka_info and extract RSA public key ---------------
@@ -577,8 +755,8 @@ function Main {
         # -- 8. Push config to Chromecast and commit -----------------------
         Set-ChromecastWifi -Ssid $HomeSsid -EncPasswd $encPasswd
 
-        # -- 9. Reconnect controlling device to home WiFi ------------------
-        Connect-Wifi -Ssid $HomeSsid -Password $HomePwd
+        # -- 9. Remove hotspot profile, reconnect PC to its own network ----
+        Restore-Wifi
         Start-Sleep -Seconds 5
 
         # -- 10. Verify Chromecast joined home network ----------------------
@@ -586,11 +764,19 @@ function Main {
 
         Write-Log "Done. Chromecast '$($script:CcSsid)' has been configured for '$HomeSsid'."
 
+    } catch {
+        Write-Host "`n[!] $($_.Exception.Message)" -ForegroundColor Red
+        if (-not $_.Exception.Data.Contains('Expected')) {
+            Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+        }
     } finally {
-        # Always scrub temp workspace, even on error
+        # Always put the PC back on its own network and scrub temp files
+        Restore-Wifi
         if (Test-Path $WorkDir) {
             Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
         }
+        Stop-Log
+        if ($Relaunched) { $null = Read-Host "`nPress Enter to close this window" }
     }
 }
 
