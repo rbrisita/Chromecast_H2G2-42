@@ -226,6 +226,15 @@ function Select-ChromecastSsid {
 # exported profile XML, which is the same in every language.
 # =============================================================================
 
+# Reads a line without echoing it and returns it as a plain string.
+function Read-Secret {
+    param([string]$Prompt)
+    $sec  = Read-Host $Prompt -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try     { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
 # SSID the wireless adapter is connected to right now, or '' if none.
 function Get-CurrentSsid {
     $adapter = Get-NetAdapter -Name $script:Iface -ErrorAction SilentlyContinue
@@ -283,6 +292,38 @@ function Get-SavedWifiProfile {
     } finally {
         Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     }
+}
+
+# Gets the home WiFi password from the saved Windows profile or a prompt,
+# and catches typos by comparing with the saved profile or asking twice.
+function Get-HomePassword {
+    param([string]$Ssid, $Saved)
+
+    $savedKey = if ($Saved) { $Saved.Key } else { '' }
+
+    if ($savedKey) {
+        $pw = Read-Secret '  Home WiFi Password (press Enter to use the one saved in Windows)'
+        if ($pw -eq '') {
+            Write-Ok "Using the password saved in Windows for '$Ssid'."
+            return $savedKey
+        }
+    } else {
+        $pw = Read-Secret '  Home WiFi Password'
+        if ($pw -eq '') { Write-Fail 'Password cannot be empty.' }
+        $again = Read-Secret '  Repeat Home WiFi Password'
+        if ($pw -cne $again) { Write-Fail 'The two passwords do not match.' }
+    }
+
+    if ($savedKey -and $pw -cne $savedKey) {
+        Write-Warn "This password differs from the one saved in Windows for '$Ssid'."
+        $answer = Read-Host '  Continue anyway? [y/N]'
+        if ($answer -notmatch '^\s*(y|yes|j|ja)\s*$') { Write-Fail 'Aborted. Please check the password.' }
+    }
+
+    if ($pw.Length -lt 8 -or $pw.Length -gt 64) {
+        Write-Warn 'WPA2 passwords are 8 to 63 characters long. Please double-check it.'
+    }
+    return $pw
 }
 
 function Connect-ChromecastHotspot {
@@ -583,7 +624,9 @@ function Confirm-ChromecastOnline {
         } catch { <# try next IP #> }
     }
 
-    Write-Warn "Chromecast not found on home network. It may still be connecting - check again in 30s."
+    Write-Warn 'Chromecast not found on the home network yet. It may still be connecting.'
+    Write-Warn 'If the TV still shows the setup screen after a minute, the WiFi password was'
+    Write-Warn 'probably wrong. The hotspot stays on in that case, so just run the script again.'
 }
 
 # =============================================================================
@@ -606,17 +649,17 @@ function Main {
             Write-Ok "Currently connected to '$origSsid'; it will be restored at the end."
         }
 
-        # -- 3. Prompt for home WiFi credentials ---------------------------
+        # -- 3. Home WiFi credentials (saved profile or prompt) ------------
         Write-Host ''
-        $HomeSsid   = Read-Host '  Home WiFi SSID'
-        $HomePwdSec = Read-Host '  Home WiFi Password' -AsSecureString
-        # Unwrap SecureString for use with crypto
-        $HomePwd    = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
-                          [Runtime.InteropServices.Marshal]::SecureStringToBSTR($HomePwdSec))
+        $HomeSsid = Read-Host '  Home WiFi SSID'
         if ([string]::IsNullOrEmpty($HomeSsid)) { Write-Fail 'SSID cannot be empty.' }
 
+        $saved = Get-SavedWifiProfile -Ssid $HomeSsid
+        $HomePwd = Get-HomePassword -Ssid $HomeSsid -Saved $saved
+
         if ($origSsid) {
-            $script:RestoreProfile = Get-SavedWifiProfile -Ssid $origSsid
+            $script:RestoreProfile = if ($origSsid -ceq $HomeSsid) { $saved }
+                                     else { Get-SavedWifiProfile -Ssid $origSsid }
         }
 
         # -- 4. Scan for and select Chromecast hotspot ---------------------
