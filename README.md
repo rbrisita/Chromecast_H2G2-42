@@ -106,9 +106,49 @@ powershell.exe -ExecutionPolicy Bypass -File .\chromecast_setup.ps1
 The script will:
 
 1. Auto-detect your wireless adapter
-2. Prompt for your home WiFi SSID and password
+2. Read your home WiFi SSID and password from `.env`, or prompt for them
 3. Scan for `Chromecast*` hotspots and present a menu if more than one is found
-4. Handle the rest automatically
+4. Handle the rest automatically and reconnect your PC to the network it was on
+
+#### Your PC's WiFi settings stay untouched
+
+The script never deletes, changes or creates the WiFi profiles saved on your
+PC. It only adds a temporary open profile for the Chromecast hotspot, removes
+it again at the end (also after an error) and then reconnects with the saved
+profile your PC was using before.
+
+#### Password check
+
+If Windows already has a saved profile for your home WiFi, you can press Enter
+to use its password, and a typed password is compared with it. Otherwise the
+password has to be entered twice. This catches typos before they are sent to
+the Chromecast.
+
+#### Settings file (`.env`, optional)
+
+Copy `.env.example` to `.env` in the script folder and fill in:
+
+```
+WIFI_SSID=MyHomeWiFi
+WIFI_PASSWORD=MyWiFiPassword
+```
+
+The password is stored in plain text, so delete `.env` after setup. It is
+listed in `.gitignore`.
+
+#### Log files
+
+Each run writes its console output to
+`logs\chromecast_setup_<date>_<time>.log` in the script folder. Passwords are
+never printed, so they never appear in the log. When the script re-launches
+itself as Administrator, the new window stays open until you press Enter.
+
+#### Localized Windows
+
+`netsh` and `arp` output is translated on non-English Windows (for example
+`Status : Verbunden` instead of `State : connected`). The script only parses
+the untranslated `SSID` line and otherwise uses `Get-NetAdapter` and exported
+profile XML, which are the same in every language.
 
 ---
 
