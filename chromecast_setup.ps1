@@ -42,6 +42,9 @@ $script:SwitchedNetwork = $false # True once the PC has left its own network
 $script:RestoreProfile  = $null  # Saved profile the PC was using before
 $script:Restored        = $false
 
+# --- Folder of this script: .env is read from and logs\ are written here ----
+$ScriptDir = $PSScriptRoot
+
 # --- Temp workspace - scrubbed in finally block -------------------------------
 $WorkDir = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName())
 $null    = New-Item -ItemType Directory -Path $WorkDir
@@ -226,6 +229,29 @@ function Select-ChromecastSsid {
 # exported profile XML, which is the same in every language.
 # =============================================================================
 
+# Reads KEY=VALUE lines from a .env file. Lines starting with # are comments.
+# Everything after the first "=" is the value (no inline comments, so "#" can
+# be part of a password); surrounding quotes are removed.
+function Import-DotEnv {
+    param([string]$Path)
+    $vars = @{}
+    if (-not (Test-Path -LiteralPath $Path)) { return $vars }
+
+    foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        if ($line -match '^\s*(#|$)') { continue }
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+            $key = $Matches[1]
+            $val = $Matches[2].Trim()
+            if ($val.Length -ge 2 -and $val[0] -eq $val[$val.Length - 1] -and "$($val[0])" -match "^['""]$") {
+                $val = $val.Substring(1, $val.Length - 2)
+            }
+            $vars[$key] = $val
+        }
+    }
+    Write-Ok "Settings loaded from $Path"
+    return $vars
+}
+
 # Reads a line without echoing it and returns it as a plain string.
 function Read-Secret {
     param([string]$Prompt)
@@ -294,14 +320,17 @@ function Get-SavedWifiProfile {
     }
 }
 
-# Gets the home WiFi password from the saved Windows profile or a prompt,
+# Gets the home WiFi password from .env, the saved Windows profile or a prompt,
 # and catches typos by comparing with the saved profile or asking twice.
 function Get-HomePassword {
-    param([string]$Ssid, $Saved)
+    param([string]$Ssid, $Saved, [string]$EnvPassword)
 
     $savedKey = if ($Saved) { $Saved.Key } else { '' }
 
-    if ($savedKey) {
+    if (-not [string]::IsNullOrEmpty($EnvPassword)) {
+        $pw = $EnvPassword
+        Write-Ok 'Home WiFi password taken from .env.'
+    } elseif ($savedKey) {
         $pw = Read-Secret '  Home WiFi Password (press Enter to use the one saved in Windows)'
         if ($pw -eq '') {
             Write-Ok "Using the password saved in Windows for '$Ssid'."
@@ -649,13 +678,21 @@ function Main {
             Write-Ok "Currently connected to '$origSsid'; it will be restored at the end."
         }
 
-        # -- 3. Home WiFi credentials (saved profile or prompt) ------------
+        # -- 3. Home WiFi credentials (.env, saved profile or prompt) ------
+        $settings = Import-DotEnv -Path (Join-Path $ScriptDir '.env')
+
         Write-Host ''
-        $HomeSsid = Read-Host '  Home WiFi SSID'
+        if ($settings.ContainsKey('WIFI_SSID') -and $settings['WIFI_SSID']) {
+            $HomeSsid = $settings['WIFI_SSID']
+            Write-Ok "Home WiFi SSID taken from .env: $HomeSsid"
+        } else {
+            $HomeSsid = Read-Host '  Home WiFi SSID'
+        }
         if ([string]::IsNullOrEmpty($HomeSsid)) { Write-Fail 'SSID cannot be empty.' }
 
         $saved = Get-SavedWifiProfile -Ssid $HomeSsid
-        $HomePwd = Get-HomePassword -Ssid $HomeSsid -Saved $saved
+        $envPw = if ($settings.ContainsKey('WIFI_PASSWORD')) { $settings['WIFI_PASSWORD'] } else { '' }
+        $HomePwd = Get-HomePassword -Ssid $HomeSsid -Saved $saved -EnvPassword $envPw
 
         if ($origSsid) {
             $script:RestoreProfile = if ($origSsid -ceq $HomeSsid) { $saved }
