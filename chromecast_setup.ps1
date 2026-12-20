@@ -37,6 +37,10 @@ $CC_CFG_NET    = '/setup/configured_networks'
 $script:Iface  = ''    # Wireless interface name  (e.g. "Wi-Fi")
 $script:CcSsid = ''    # Chosen Chromecast hotspot SSID
 $script:CcIp   = ''    # Chromecast IP or hostname on the active network
+$script:HotspotProfile  = ''     # Temporary profile added for the hotspot
+$script:SwitchedNetwork = $false # True once the PC has left its own network
+$script:RestoreProfile  = $null  # Saved profile the PC was using before
+$script:Restored        = $false
 
 # --- Temp workspace - scrubbed in finally block -------------------------------
 $WorkDir = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName())
@@ -210,18 +214,82 @@ function Select-ChromecastSsid {
 }
 
 # =============================================================================
-# SECTION 5: WiFi Connect via netsh
-# netsh requires a saved profile XML to connect to any network. We build a
-# minimal profile on the fly, add it (removing any prior profile with the same
-# name first), connect, then poll until connected or timeout.
+# SECTION 5: Settings, passwords and WiFi handling
+#
+# The PC's own saved WiFi profiles are never deleted, changed or created. Only
+# a temporary open profile for the Chromecast hotspot is added, and it is
+# removed again at the end. Afterwards the PC reconnects with the saved profile
+# it was using before the script started.
+#
+# netsh output is translated on non-English Windows. Only the untranslated
+# "SSID" line is parsed; everything else comes from Get-NetAdapter or from
+# exported profile XML, which is the same in every language.
 # =============================================================================
 
-function New-WifiProfileXml {
-    param([string]$Ssid, [string]$Password)
+# SSID the wireless adapter is connected to right now, or '' if none.
+function Get-CurrentSsid {
+    $adapter = Get-NetAdapter -Name $script:Iface -ErrorAction SilentlyContinue
+    if (-not $adapter -or [int]$adapter.InterfaceOperationalStatus -ne 1) { return '' }
 
-    if ([string]::IsNullOrEmpty($Password)) {
-        # Open network - used for Chromecast hotspot
-        return @"
+    $out = (netsh wlan show interfaces 2>&1) | Out-String
+    if ($out -match '(?m)^\s+SSID\s+:\s*(.+?)\s*$') { return $Matches[1] }
+    return ''
+}
+
+function Wait-WifiConnected {
+    param([string]$Ssid, [int]$TimeoutSec = 30)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-CurrentSsid) -ceq $Ssid) { return $true }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
+# Finds the saved Windows profile for an SSID, read-only. Returns its profile
+# name and stored password, or $null. The export holds passwords in clear text,
+# so it is deleted right after reading.
+function Get-SavedWifiProfile {
+    param([string]$Ssid)
+
+    $dir = Join-Path $WorkDir ([System.IO.Path]::GetRandomFileName())
+    $null = New-Item -ItemType Directory -Path $dir
+    $ns   = @{ w = 'http://www.microsoft.com/networking/WLAN/profile/v1' }
+
+    try {
+        $null = netsh wlan export profile folder="$dir" interface="$($script:Iface)" key=clear 2>&1
+
+        foreach ($file in Get-ChildItem -LiteralPath $dir -Filter '*.xml') {
+            $xml = New-Object System.Xml.XmlDocument
+            try { $xml.Load($file.FullName) } catch { continue }
+
+            $ssidNode = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:SSIDConfig/w:SSID/w:name' |
+                        Select-Object -First 1
+            if (-not $ssidNode -or $ssidNode.Node.InnerText -cne $Ssid) { continue }
+
+            $nameNode = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:name' |
+                        Select-Object -First 1
+            $keyNode  = Select-Xml -Xml $xml -Namespace $ns -XPath '/w:WLANProfile/w:MSM/w:security/w:sharedKey/w:keyMaterial' |
+                        Select-Object -First 1
+
+            return [pscustomobject]@{
+                Name = $nameNode.Node.InnerText
+                Ssid = $Ssid
+                Key  = if ($keyNode) { $keyNode.Node.InnerText } else { '' }
+            }
+        }
+        return $null
+    } finally {
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    }
+}
+
+function Connect-ChromecastHotspot {
+    param([string]$Ssid)
+    Write-Log "Connecting to '$Ssid'..."
+
+    $profileXml = @"
 <?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
   <name>$Ssid</name>
@@ -235,68 +303,19 @@ function New-WifiProfileXml {
   </authEncryption></security></MSM>
 </WLANProfile>
 "@
-    }
+    $profilePath = Join-Path $WorkDir 'hotspot_profile.xml'
+    $profileXml | Out-File -FilePath $profilePath -Encoding utf8 -Force
 
-    # WPA2-PSK - used for home network
-    return @"
-<?xml version="1.0"?>
-<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>$Ssid</name>
-  <SSIDConfig><SSID><name>$Ssid</name></SSID></SSIDConfig>
-  <connectionType>ESS</connectionType>
-  <connectionMode>manual</connectionMode>
-  <MSM><security>
-    <authEncryption>
-      <authentication>WPA2PSK</authentication>
-      <encryption>AES</encryption>
-      <useOneX>false</useOneX>
-    </authEncryption>
-    <sharedKey>
-      <keyType>passPhrase</keyType>
-      <protected>false</protected>
-      <keyMaterial>$Password</keyMaterial>
-    </sharedKey>
-  </security></MSM>
-</WLANProfile>
-"@
-}
-
-function Wait-WifiConnected {
-    param([string]$Ssid, [int]$TimeoutSec = 30)
-
-    $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    $escaped  = [regex]::Escape($Ssid)
-
-    while ((Get-Date) -lt $deadline) {
-        $out = (netsh wlan show interfaces 2>&1) | Out-String
-        # "SSID" is not translated by Windows, but "State : connected" is, so the
-        # link state is read as a number instead (InterfaceOperationalStatus 1 = up).
-        $adapter = Get-NetAdapter -Name $script:Iface -ErrorAction SilentlyContinue
-        if ($out -match "(?m)^\s+SSID\s+:\s+$escaped\s*$" -and
-            $adapter -and [int]$adapter.InterfaceOperationalStatus -eq 1) {
-            return $true
-        }
-        Start-Sleep -Seconds 2
-    }
-    return $false
-}
-
-function Connect-Wifi {
-    param([string]$Ssid, [string]$Password = '')
-    Write-Log "Connecting to '$Ssid'..."
-
-    $profilePath = Join-Path $WorkDir 'profile.xml'
-    New-WifiProfileXml -Ssid $Ssid -Password $Password |
-        Out-File -FilePath $profilePath -Encoding utf8 -Force
-
-    # Remove any pre-existing profile to avoid stale config conflicts
+    # Only the Chromecast's own hotspot profile is ever replaced.
     $null = netsh wlan delete profile name="$Ssid" interface="$($script:Iface)" 2>&1
 
     $addOut = netsh wlan add profile filename="$profilePath" `
                     interface="$($script:Iface)" user=all 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Fail "Failed to add WiFi profile for '$Ssid': $addOut"
+        Write-Fail "Failed to add temporary WiFi profile for '$Ssid': $addOut"
     }
+    $script:HotspotProfile  = $Ssid
+    $script:SwitchedNetwork = $true
 
     $connOut = netsh wlan connect name="$Ssid" interface="$($script:Iface)" 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -308,6 +327,33 @@ function Connect-Wifi {
     }
 
     Write-Ok "Connected to '$Ssid'."
+}
+
+# Removes the temporary hotspot profile and reconnects the PC with the saved
+# profile it used before. Runs at most once, also after an error.
+function Restore-Wifi {
+    if ($script:Restored -or -not $script:SwitchedNetwork) { return }
+    $script:Restored = $true
+
+    if ($script:HotspotProfile) {
+        $null = netsh wlan delete profile name="$($script:HotspotProfile)" interface="$($script:Iface)" 2>&1
+        Write-Ok "Removed temporary profile '$($script:HotspotProfile)'."
+        $script:HotspotProfile = ''
+    }
+
+    $p = $script:RestoreProfile
+    if (-not $p) {
+        Write-Warn 'The PC was not connected to a saved WiFi before. Reconnect manually if needed.'
+        return
+    }
+
+    Write-Log "Reconnecting to '$($p.Ssid)' using its saved Windows profile..."
+    $null = netsh wlan connect name="$($p.Name)" ssid="$($p.Ssid)" interface="$($script:Iface)" 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Wait-WifiConnected -Ssid $p.Ssid -TimeoutSec 30)) {
+        Write-Warn "Could not reconnect to '$($p.Ssid)' automatically. Its saved profile is unchanged; reconnect manually."
+        return
+    }
+    Write-Ok "Reconnected to '$($p.Ssid)'."
 }
 
 # =============================================================================
@@ -549,23 +595,35 @@ function Main {
         # -- 1. Elevate if needed -------------------------------------------
         Invoke-ElevatedIfNeeded
 
-        # -- 2. Detect wireless interface ----------------------------------
+        # -- 2. Detect wireless interface and current network --------------
         Get-WifiInterface
+
+        $origSsid = Get-CurrentSsid
+        if ($origSsid -like 'Chromecast*') {
+            Write-Warn "The PC is connected to '$origSsid'; this will not be restored afterwards."
+            $origSsid = ''
+        } elseif ($origSsid) {
+            Write-Ok "Currently connected to '$origSsid'; it will be restored at the end."
+        }
 
         # -- 3. Prompt for home WiFi credentials ---------------------------
         Write-Host ''
         $HomeSsid   = Read-Host '  Home WiFi SSID'
         $HomePwdSec = Read-Host '  Home WiFi Password' -AsSecureString
-        # Unwrap SecureString for use with crypto and netsh profile XML
+        # Unwrap SecureString for use with crypto
         $HomePwd    = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
                           [Runtime.InteropServices.Marshal]::SecureStringToBSTR($HomePwdSec))
         if ([string]::IsNullOrEmpty($HomeSsid)) { Write-Fail 'SSID cannot be empty.' }
 
+        if ($origSsid) {
+            $script:RestoreProfile = Get-SavedWifiProfile -Ssid $origSsid
+        }
+
         # -- 4. Scan for and select Chromecast hotspot ---------------------
         Select-ChromecastSsid
 
-        # -- 5. Connect to Chromecast hotspot (open network) ---------------
-        Connect-Wifi -Ssid $script:CcSsid -Password ''
+        # -- 5. Connect to Chromecast hotspot (temporary open profile) -----
+        Connect-ChromecastHotspot -Ssid $script:CcSsid
         Start-Sleep -Seconds 3
 
         # -- 6. Fetch eureka_info and extract RSA public key ---------------
@@ -585,8 +643,8 @@ function Main {
         # -- 8. Push config to Chromecast and commit -----------------------
         Set-ChromecastWifi -Ssid $HomeSsid -EncPasswd $encPasswd
 
-        # -- 9. Reconnect controlling device to home WiFi ------------------
-        Connect-Wifi -Ssid $HomeSsid -Password $HomePwd
+        # -- 9. Remove hotspot profile, reconnect PC to its own network ----
+        Restore-Wifi
         Start-Sleep -Seconds 5
 
         # -- 10. Verify Chromecast joined home network ----------------------
@@ -595,7 +653,8 @@ function Main {
         Write-Log "Done. Chromecast '$($script:CcSsid)' has been configured for '$HomeSsid'."
 
     } finally {
-        # Always scrub temp workspace, even on error
+        # Always put the PC back on its own network and scrub temp files
+        Restore-Wifi
         if (Test-Path $WorkDir) {
             Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
         }
